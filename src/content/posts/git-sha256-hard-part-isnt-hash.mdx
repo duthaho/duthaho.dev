@@ -1,0 +1,119 @@
+---
+num: 24
+title: "Git is moving beyond SHA-1"
+titleEm: "but the hard part isn't the hash"
+description: "GitHub's SHA-256 repository preview changes object IDs, but the real migration risk lives in tooling assumptions, cross-format boundaries, and the inability to switch an existing repository in place."
+date: 2026-12-05
+pinned: false
+filename: "git-sha256-hard-part-isnt-hash.md"
+readMore:
+  - kind: "source"
+    title: "SHA-256 Git repositories are now in public preview"
+    href: "https://blog.github.com/changelog/2026-12-03-sha-256-git-repositories-are-now-in-public-preview/"
+    by: "GitHub Changelog, December 3, 2026"
+  - kind: "source"
+    title: "About repositories — SHA-256 repositories"
+    href: "https://docs.github.com/en/repositories/creating-and-managing-repositories/about-repositories"
+    by: "GitHub's current limitations and client requirements"
+  - kind: "source"
+    title: "Git — hash function transition"
+    href: "https://git-scm.com/docs/hash-function-transition"
+    by: "Git's technical transition design, not a promise of current host support"
+  - kind: "source"
+    title: "Highlights from Git 2.45"
+    href: "https://github.blog/open-source/git/highlights-from-git-2-45/"
+    by: "context on experimental compatibility object formats"
+  - kind: "source"
+    title: "Get the hash algorithm for a repository"
+    href: "https://docs.github.com/en/rest/repos/repos#get-the-hash-algorithm-for-a-repository"
+    by: "GitHub REST API reference"
+---
+import Callout from '../../components/Callout.astro';
+import Finding from '../../components/Finding.astro';
+import Diagram from '../../components/Diagram.astro';
+import PullQuote from '../../components/PullQuote.astro';
+import Aside from '../../components/Aside.astro';
+
+A Git commit hash looks like a small, self-contained piece of metadata. It fits in a release note, a deployment dashboard, a webhook payload and a support ticket. After a while, teams begin to treat its shape as a law of nature: forty lowercase hexadecimal characters, forever. Then the shape changes.
+
+On [December 3, 2026, GitHub announced a public preview of SHA-256 repositories](https://blog.github.com/changelog/2026-12-03-sha-256-git-repositories-are-now-in-public-preview/). New repositories can choose SHA-256 rather than the traditional SHA-1. Existing GitHub repositories remain SHA-1; the service does **not** offer an in-place algorithm switch. The preview is significant, but it is not a universal migration event or a reason to rewrite every commit in a running project this weekend.
+
+The hash algorithm is the easy part to name. The hard part is discovering how much of our infrastructure silently assumes what a Git object ID looks like.
+
+## An object ID is part of the data model
+
+Git identifies blobs, trees, commits and tags with hashes. A blob holds file data. A tree names entries by their object IDs; a commit points to a tree and parent commits. The [Git hash-function transition design](https://git-scm.com/docs/hash-function-transition) makes a subtle point: changing the algorithm changes not only the *names* of objects but also the *contents* of objects that refer to other objects. A SHA-256 tree references SHA-256 IDs; a SHA-256 commit references a SHA-256 tree and parents. The file data of a blob can stay identical while its object ID changes.
+
+<Diagram label="The identity change propagates through references" code={`\nfile bytes → blob ID\n               ↓\n        tree includes blob ID → tree ID\n                                ↓\n                   commit includes tree ID → commit ID\n\nChange the object format and the IDs embedded in trees and commits change too.\n`} />
+
+That is why "replace the hash function and rehash the final commit" is not a migration procedure. Nor is a SHA-256 object ID simply the SHA-256 digest of the forty-character SHA-1 ID. Git's object representation includes type, size and content; the content of referencing objects changes as their embedded references change. The transition design discusses mapping object names across formats, but a mapping is an engineering mechanism, not permission to pretend the formats are interchangeable at every boundary.
+
+The security reason is real: SHA-1 has known collision weaknesses, and Git's move toward SHA-256 is about a stronger object identity scheme. But security is only one axis of this change. An upgrade that makes the object store stronger while breaking a release pipeline is not a successful rollout.
+
+## Forty characters became a contract nobody signed
+
+[GitHub's repository documentation](https://docs.github.com/en/repositories/creating-and-managing-repositories/about-repositories) states the concrete compatibility difference: SHA-1 object IDs are **40** hexadecimal characters; SHA-256 IDs are **64**. The Changelog specifically calls out API responses, webhooks and tools that read IDs. The problem isn't that a database can't store another twenty-four characters. It is that the forty-character assumption tends to be copied into many layers.
+
+- A column or validation schema declares `CHAR(40)` and rejects the new value, truncates it, or stores a malformed reference.
+- A parser uses a forty-character regular expression, turning a full SHA-256 ID into a valid-looking but incomplete prefix.
+- A CI script extracts a commit ID from a log line by fixed width, then checks out, tags or uploads an artifact under the wrong identifier.
+- A webhook consumer treats an all-zero object ID as exactly forty zeros. GitHub's docs explicitly warn that the all-zero ID in branch and tag creation/deletion payloads must work at either length.
+- A deployment database joins commit IDs from builds, releases and issue trackers without storing which repository and object format they belong to.
+
+The final bullet is a design inference, not a documented GitHub bug. It is the kind of failure to look for when an identifier has been used as a global key. Store IDs as identifiers, not as integers or silently truncated display strings. Keep the repository and algorithm context when that context matters. If a UI wants a short hash for humans, shorten it **at presentation time** and retain the full value underneath; a short hash is not a durable cross-system primary key.
+
+<Finding n="01" title="The first broken integration may be downstream">
+Git itself may clone a SHA-256 repository while the release tooling still assumes SHA-1. Trace the ID from the event that starts a build through test reporting, artifact naming, deployment, rollback and incident search. A green clone is just the first link in the chain.
+</Finding>
+
+## A transition design is not a host capability
+
+Git's [transition document](https://git-scm.com/docs/hash-function-transition) describes a route toward interoperability, including a mapping between SHA-1 and SHA-256 object names. The [Git 2.45 release discussion](https://github.blog/open-source/git/highlights-from-git-2-45/) describes **preliminary** compatibility-object-format support that can refer to an object by its native and compatibility hashes. This is valuable work, but it should not be read as "my existing GitHub repository can now be converted" or "pushing between different object formats works everywhere."
+
+GitHub's [current SHA-256 repository limitations](https://docs.github.com/en/repositories/creating-and-managing-repositories/about-repositories) are more specific: the format is chosen when a repository is created; it cannot be changed after creation. Git cannot push or fetch between repositories using different hash algorithms under this documented workflow. Clones and forks retain the source repository's format. If you already have a SHA-1 repository on GitHub, the preview does not change its IDs, and a new SHA-256 repository is a **different repository**, with all the migration work that implies.
+
+<Callout label="Avoid a false equivalence">
+A design for translating object identities is not the same as GitHub offering an in-place conversion of an existing repository. The Git transition text contains plans and historical constraints; use the current GitHub Docs to decide what the service supports today. Do not promise a push, fetch, fork or migration path merely because the underlying Git project has explored the mechanics.
+</Callout>
+
+There are also two easy-to-miss client requirements. GitHub documents **Git 2.30 or later** for SHA-256 repositories, and **Git 2.41 or later** to clone an *empty* SHA-256 repository. The announcement says that cloning a repository chooses the server's object format automatically; that convenience does not upgrade an old Git binary or a separate Git implementation such as libgit2. The GitHub CLI and GitHub Desktop, according to the same current documentation, do **not** have an option to *create* SHA-256 repositories. This is a creation-UI limitation, not a claim that either tool can never interact with such a repository.
+
+<PullQuote>
+The question isn't "does our Git support SHA-256?" It is "does every step that consumes a Git object ID support the format of this repository?"
+</PullQuote>
+
+## Detect the format; don't guess from a sample ID
+
+A forty- or sixty-four-character string is useful evidence when debugging a payload. It is not the authoritative answer to the question "what algorithm does this repository use?" Abbreviated IDs exist, a webhook can supply a sentinel of zeros, and an integration can truncate values before you see them. GitHub explicitly advises against determining the algorithm by ID length alone.
+
+For a local checkout, the documented command is:
+
+```sh
+git rev-parse --show-object-format
+```
+
+For a repository on GitHub, use its [hash-algorithm API endpoint](https://docs.github.com/en/rest/repos/repos#get-the-hash-algorithm-for-a-repository):
+
+```text
+GET /repos/{owner}/{repo}/hash-algorithm
+```
+
+It returns a `hash_algorithm` field. An integration can use repository context to choose validation and storage rules before processing object IDs, rather than using the first arbitrary SHA-looking string to guess. This is especially useful for event consumers handling both existing SHA-1 repositories and new SHA-256 repositories.
+
+I verified the basic local behavior with a disposable repository using `git init --object-format=sha256` and Git 2.47.3: `git rev-parse --show-object-format` reported `sha256`, and the full `HEAD` ID was 64 characters. The existing repository that hosts this blog still reported `sha1` through GitHub's API on December 5, 2026. That local smoke test confirms the commands and this repository's current state; it does **not** certify GitHub's preview or every CI integration.
+
+## The small, reversible experiment
+
+The sensible pilot is a **new, noncritical repository**, not an attempt to convert an established one in place. Before inviting production dependencies, I would write down a short acceptance contract:
+
+1. **Choose deliberately.** Create a disposable SHA-256 repository through a currently supported GitHub creation path. Record its format with the API and from a checkout, and check the Git versions used on developer machines and runners.
+2. **Exercise the full event path.** Push a commit and tag, open and update a pull request, then create and delete a branch. Capture real webhook payloads to validate full IDs, zero sentinels and any fixed-width database or parser fields.
+3. **Run the actual build.** Use the team's Git client, alternative Git implementations, Actions or other CI, release tooling and deployment system. Check artifact provenance and rollback lookup, not just successful compilation.
+4. **Test boundaries.** Verify what happens when dependencies, submodules or automation refer to SHA-1 repositories. Do not assume cross-format push/fetch or an in-place conversion is available because a compatibility design exists.
+5. **Keep a way out.** If a downstream tool is not ready, keep the existing SHA-1 workflow for production while fixing that tool. For a SHA-256 pilot, a new SHA-1 repository is a *new start*, not a magic reversal of IDs or history; plan what you would need to recreate or retire.
+
+<Aside>
+GitHub's SHA-256 repositories are a public preview as of the December 3, 2026 announcement. The published compatibility and creation rules may change. The local command check above is a narrow smoke test, not a test of cross-format migration or a claim that GitHub features beyond those documented here work end to end.
+</Aside>
+
+Better hashes matter. But the practical unit of migration is not one digest function; it is the graph of objects, the repositories and their hosting rules, and every interface that passes an object ID around. Before declaring the stronger format ready, make sure the weakest consumer of that ID knows what it is looking at.
