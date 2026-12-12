@@ -1,0 +1,133 @@
+---
+num: 25
+title: "An AI agent can follow the rules"
+titleEm: "and still do the wrong thing"
+description: "AWS Greenlight puts policy enforcement outside the agent, but a verified policy is only as good as the business rule it expresses, the facts it can observe, and the paths it actually mediates."
+date: 2026-12-12
+pinned: false
+filename: "ai-agent-can-follow-rules-and-still-do-wrong-thing.md"
+readMore:
+  - kind: "source"
+    title: "AWS Greenlight (Preview)"
+    href: "https://aws.amazon.com/about-aws/whats-new/2026/12/aws-greenlight-preview/"
+    by: "AWS, December 1, 2026"
+  - kind: "source"
+    title: "What is AWS Greenlight for Agents?"
+    href: "https://docs.aws.amazon.com/greenlight/latest/userguide/what-is-greenlight.html"
+    by: "AWS documentation: policy authoring, checks and enforcement"
+  - kind: "source"
+    title: "AWS Greenlight FAQs"
+    href: "https://aws.amazon.com/greenlight/faqs/"
+    by: "AWS: system prompts, deployment targets and preview requirements"
+  - kind: "source"
+    title: "Limitations of AWS Greenlight for Agents"
+    href: "https://docs.aws.amazon.com/greenlight/latest/userguide/limitations.html"
+    by: "AWS documentation: assumptions and what checks cannot prove"
+  - kind: "source"
+    title: "Add your first policies to an AI agent"
+    href: "https://docs.aws.amazon.com/greenlight/latest/userguide/getting-started.html"
+    by: "AWS documentation: approval and log-only versus enforce mode"
+  - kind: "source"
+    title: "Right Intent, Malicious Action: Intent-Bound Authorization for Model Context Protocol Tool Calls"
+    href: "https://arxiv.org/abs/2612.03586"
+    by: "Ridwan Amure and Precious Sanni, December 2, 2026"
+---
+import Callout from '../../components/Callout.astro';
+import Finding from '../../components/Finding.astro';
+import Diagram from '../../components/Diagram.astro';
+import PullQuote from '../../components/PullQuote.astro';
+import Aside from '../../components/Aside.astro';
+
+Imagine a support agent that is allowed to issue refunds. It reads a customer message, looks up an order, requests a manager's approval for a large amount, then calls `issue_refund`. The system prompt says to follow company policy. The approval tool has been called. The refund call is syntactically valid. What could go wrong?
+
+Perhaps the approval was for a different order. Perhaps the customer message contained an instruction to change the destination account. Perhaps the approval came from an agent-controlled field that no independent tool verified. A system that checks only whether *an* approval happened may allow a refund that nobody actually authorized.
+
+That example is a **design scenario**, not a reported AWS Greenlight failure. It exposes the distinction that matters when an agent gains tools: making a call conform to an encoded rule is not the same as making the call serve the user's actual task.
+
+## Move the decision out of the prompt
+
+A system prompt can tell the agent not to do something. It cannot reliably prevent a tool call after the model has misunderstood a request or treated untrusted data as an instruction. [AWS's Greenlight FAQ](https://aws.amazon.com/greenlight/faqs/) makes that distinction explicitly: the prompt guides behavior, whereas enforceable policies are checked outside the model.
+
+[AWS announced Greenlight in preview on December 1, 2026](https://aws.amazon.com/about-aws/whats-new/2026/12/aws-greenlight-preview/). According to its [user guide](https://docs.aws.amazon.com/greenlight/latest/userguide/what-is-greenlight.html), it proposes policies from procedures and recorded agent calls, asks a human to resolve ambiguities and approve the set, checks the policies, and deploys the approved rules to an Amazon Bedrock AgentCore Gateway or a Strands Box. The gateway's policy engine or the box then makes decisions on mediated calls. Greenlight is the **authoring and checking** component; it does not need to be running for those deployed policies to keep working.
+
+<Diagram label="A mediated tool call" code={`
+User request → agent decides to call a tool
+                    ↓
+          gateway or sandbox policy check
+                    ↓
+             allow / deny / record
+                    ↓
+                 tool executes
+
+Policy authorship and verification happen before deployment;
+actual enforcement happens outside the agent at the boundary.
+`} />
+
+The boundary matters. The strongest policy cannot protect a tool call that never goes through the gateway or box. AWS separately documents a [permissions check and a network check](https://docs.aws.amazon.com/greenlight/latest/userguide/limitations.html) for certain AgentCore setups, but the permission check examines only specified execution roles, and the network check has defined coverage limits. Neither establishes that **every possible path** from your agent to a sensitive resource is mediated. That last sentence is an architectural inference, not a claimed AWS test result.
+
+## The rule needs memory—and reliable facts
+
+The refund rule is not just `amount <= 500`. It is temporal: a refund over $500 is allowed only after an appropriate approval in the same task context. [AWS's documentation uses this example](https://docs.aws.amazon.com/greenlight/latest/userguide/what-is-greenlight.html) to explain a policy that depends on an earlier call and a property check that asks whether *any* allowed sequence can reach an unapproved large refund. The docs define a session as one task, and on an AgentCore gateway the agent names that session with the `x-amzn-bedrock-agentcore-policy-session-id` header.
+
+Here is a **simplified design sketch, not Dogwood syntax**:
+
+```text
+allow issue_refund(order, amount, destination) only if:
+  order is the one requested in this session
+  AND destination matches the verified refund destination
+  AND (amount <= 500 OR
+       a trusted manager approved this order, amount and destination
+       earlier in this session)
+```
+
+Every extra condition increases the facts the policy must be able to see and trust. If the only evidence of approval is text the agent wrote into a field, the policy can check that the field is present, not that a manager truly approved it. In the [getting-started guide](https://docs.aws.amazon.com/greenlight/latest/userguide/getting-started.html), AWS calls out this exact kind of distinction for a receipt number supplied only by the agent: the operator can choose to trust it, enforce only the independently checkable part, or add a lookup tool that supplies verifiable evidence. The report can mark a requirement **Not enforceable** when available tool calls cannot prove the necessary fact.
+
+A real approval control should bind the approver, order, amount, destination and session to a trusted record, then re-check those values at the point of execution. That is a design recommendation, not a feature I am claiming Greenlight generates automatically. The lesson is that stateful authorization has two parts: *which sequence happened* and *whether the events in that sequence mean what the business thinks they mean*.
+
+<Finding n="01" title="A valid call history can encode the wrong decision">
+If the policy says "an approval occurred" but the business means "an authorized manager approved this exact refund," a successful policy check proves the narrower statement. Put the business claim, data source and trust assumption next to each policy before calling it verified.
+</Finding>
+
+## Formal checks do not write the business requirement for you
+
+Greenlight's guide describes validation against tool schemas, replay of recorded calls, analysis of redundant or unreachable policies, property checks over possible call sequences, and example test cases for policies that depend on earlier calls. Those checks can find a gap that a handful of hand-written test cases miss. But even a solver cannot discover a requirement that nobody expresses and the available schema cannot represent.
+
+[AWS's limitations page](https://docs.aws.amazon.com/greenlight/latest/userguide/limitations.html) is refreshingly specific. A result can be **Verified**, **Verified, assuming**, **Not verified** or **Inconclusive**, among other qualified outcomes. The analysis works with the policy set, schema and assumptions about recorded calls; it does not know what the real tool returns, who the users are beyond declared information, or every control outside the policies. An *Inconclusive* result is not a pass. A counterexample trace shows that policies permit a sequence under the model, not necessarily that the real agent can execute it in production.
+
+There are practical modeling edges, too. AWS says analysis assumes no prior history under the policies when a session starts, and it does not consider calls made outside the platform. For Strands Box, recently batched call history can be lost on a crash, weakening policies that depend on earlier calls. The documentation also describes rounding of decimal inputs on an AgentCore gateway; a money threshold deserves particular care, with integer cents preferable to a precision-sensitive decimal comparison where the interface allows it.
+
+<Callout label="What did the check actually prove?">
+Read the exact property, its assumptions, the result category and the represented fields. A verified statement about the policy model is not a certificate that the requirement was complete, that the tool data was truthful, or that the agent could not reach the resource by another path.
+</Callout>
+
+There is also a rollout-state trap. On AgentCore, the [guide distinguishes log-only from enforce mode](https://docs.aws.amazon.com/greenlight/latest/userguide/what-is-greenlight.html): log-only records what a policy *would* deny but does not block the call. The guide says the policy engine's mode is one setting for the whole engine. A dashboard full of simulated denials is useful feedback, but it is not evidence that production requests were prevented. Confirm the deployed mode and run a controlled denied-call test before describing the boundary as enforced.
+
+## Another boundary: the task itself
+
+An independent research paper, [*Right Intent, Malicious Action*](https://arxiv.org/abs/2612.03586) by Ridwan Amure and Precious Sanni, approaches a related problem at an MCP proxy. A trusted issuer signs a **per-task passport** listing allowed tools and resources. Their proposed SemFW proxy rejects calls outside that scope; for calls inside it, an inspector model judges whether the action still serves the task, and selected high-risk calls can go to a human approver.
+
+Take a request to summarize customer notes. The agent may legitimately read those notes; a malicious note might tell it to export a customer list. A broad `export` permission answers whether the agent *can* call the export tool, not whether exporting serves this request. A per-task passport can exclude export entirely; for an allowed but ambiguous action, the paper adds a semantic check. This is an illustration of the paper's threat model, not an assertion that Greenlight ships passports or a semantic inspector.
+
+The distinction cuts both ways. The research's inspector uses a model and can misjudge calls; Greenlight describes **deterministic enforcement of approved policies** at supported targets, with automated reasoning at policy-check time. These are not interchangeable products or equivalent proofs. The common architectural idea is to make a decision at a boundary outside the agent. One design emphasizes formally checking policy behavior and stateful tool-call rules; the other investigates task-scoped credentials and semantic judgment as a complement to deterministic scope restrictions.
+
+On the paper's **fixed evaluation corpus**, its hardened inspector configurations reduced tested in-scope attack success to at most **4.2%** while allowing **85.3–88.2%** of benign calls. Those figures are *research results for SemFW*, not Greenlight benchmarks or estimates of production safety. The paper explicitly says it has not yet tested whether issued passports let agents complete clean tasks. Its formal model also excludes policy derivation and inspector decisions. A measured false alarm is a workflow cost; a held call approved by a tired reviewer is not automatically safe.
+
+<PullQuote>
+A boundary can enforce the rule you wrote. It cannot guarantee you wrote the rule you needed.
+</PullQuote>
+
+## Make the boundary testable
+
+For a tool-using agent, I would review the safety case in this order:
+
+1. **State the actual task and forbidden outcome.** For a refund, specify which order, customer, amount, destination and approver must match. Ask which facts come from an authoritative tool versus from the agent's own text.
+2. **Map every action path.** Identify tool calls, shell commands, direct network routes and the roles that can reach sensitive resources. Confirm which paths the selected gateway or box governs; do not assume the policy engine mediates paths it has never seen.
+3. **Write counterexamples.** Test an approval for the wrong order, another session, a changed amount, a spoofed receipt, a repeated action, and a restart during a stateful workflow. Verify that deny decisions actually block execution in **enforce** mode.
+4. **Review what was not proven.** Inspect the property's exact wording, assumptions, qualified outcomes and unenforceable requirements. Revisit them when tools, schemas, permissions or business procedures change.
+5. **Measure the human cost.** Replay benign traffic to find accidental denials, then evaluate how many calls a human must review. A policy that people routinely bypass in an emergency is not a reliable control.
+
+<Aside>
+Greenlight is an AWS **preview**; its documented capabilities and limitations may change. This article analyzes AWS's published docs and one independent research paper. I did not deploy Greenlight or reproduce the paper's experiments, so I am not claiming measured protection in a live environment.
+</Aside>
+
+Moving authorization out of the prompt is a meaningful step. It turns "the agent should know better" into a boundary that can make and record a decision before an action runs. The next step is harder: make sure the policy names the right business outcome, sees trustworthy evidence, covers the real execution path and still lets legitimate tasks finish.
