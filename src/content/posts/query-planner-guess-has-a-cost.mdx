@@ -1,0 +1,109 @@
+---
+num: 26
+title: "A query planner makes a guess"
+titleEm: "and that guess has a cost"
+description: "Cloudflare Basin SQL can now collect table statistics automatically. The interesting question is not whether the planner has numbers, but which guesses they improve—and what collecting those numbers costs."
+date: 2026-12-20
+pinned: false
+filename: "query-planner-guess-has-a-cost.md"
+readMore:
+  - kind: "source"
+    title: "Basin SQL now supports automatic table statistics"
+    href: "https://developers.cloudflare.com/changelog/post/2026-12-15-automatic-statistics/"
+    by: "Cloudflare, December 15, 2026"
+  - kind: "source"
+    title: "Basin SQL reference: Warehouse settings and EXPLAIN"
+    href: "https://developers.cloudflare.com/basin-sql/sql-reference/"
+    by: "Cloudflare documentation"
+  - kind: "source"
+    title: "Basin SQL limitations and best practices"
+    href: "https://developers.cloudflare.com/basin-sql/reference/limitations-best-practices/"
+    by: "Cloudflare documentation"
+  - kind: "source"
+    title: "Statistics Used by the Planner"
+    href: "https://www.postgresql.org/docs/current/planner-stats.html"
+    by: "PostgreSQL documentation"
+  - kind: "source"
+    title: "Query Optimizer Concepts"
+    href: "https://docs.oracle.com/en/database/oracle/oracle-database/26/tgsql/query-optimizer-concepts.html"
+    by: "Oracle Database SQL Tuning Guide"
+---
+import Callout from '../../components/Callout.astro';
+import Finding from '../../components/Finding.astro';
+import Diagram from '../../components/Diagram.astro';
+import PullQuote from '../../components/PullQuote.astro';
+import Aside from '../../components/Aside.astro';
+
+The SQL text does not say which table to read first, which side of a join to build in memory, or how many rows will survive a filter. The planner has to choose a physical path before seeing the actual result. That choice is a bet on *cardinality*: how much data will flow through each operation.
+
+Suppose a table contains a million orders. The planner estimates that a filter will keep 1%, or 10,000 rows. In reality, it keeps 40%, or 400,000 rows. That is a **40-fold underestimate**. A join strategy that looked cheap with 10,000 rows might now retain a much larger intermediate result, consume more memory, or spill to storage. The numbers here are illustrative, **not** a Basin SQL benchmark or a claim about its particular join algorithm.
+
+[Oracle's optimizer guide](https://docs.oracle.com/en/database/oracle/oracle-database/26/tgsql/query-optimizer-concepts.html) describes the general mechanism: an estimator uses selectivity to derive cardinality and considers resource costs when choosing among candidate plans. Accurate SQL syntax is not enough to get an accurate plan; the input estimates matter.
+
+<Diagram label="From an estimate to a plan" code={`
+Table size + predicate selectivity
+             ↓
+Estimated rows after each filter and join
+             ↓
+Candidate join orders / execution strategies
+             ↓
+Estimated resource cost → chosen plan
+             ↓
+Actual rows and memory use may disagree
+`} />
+
+## What changed in Basin SQL
+
+On [December 15, 2026, Cloudflare announced](https://developers.cloudflare.com/changelog/post/2026-12-15-automatic-statistics/) that Basin SQL supports automatic table statistics. Its [SQL reference](https://developers.cloudflare.com/basin-sql/sql-reference/) says those statistics help estimate how many rows each stage of a query will produce, especially for multi-table joins. The feature is **off by default**. To enable it for a selected warehouse:
+
+```sql
+SET stats.enabled = true;
+SHOW stats.enabled;
+```
+
+This is a persistent **warehouse setting**, not a hint on just one query: the reference says it applies to everyone who queries that warehouse. `SET stats.enabled = false` disables it; `RESET stats.enabled` returns to the inherited default of `false`. It would be a mistake to flip it on and off in a shared warehouse as if each experiment affected only your own session.
+
+Cloudflare reports that with statistics enabled, Basin SQL completed **all 103 queries derived from TPC-DS at scale factor 1,000**, described as a 1 TB dataset. Its *internal* benchmark reports an average performance improvement of **1.34×** with statistics enabled. For one highlighted query, Q86, the reported times were **53.92 seconds without** and **4.68 seconds with** statistics. These are Cloudflare's measurements on its benchmark, not a guaranteed speedup for every query or a measurement on your data. The announcement does not make the highlighted Q86 improvement the typical result.
+
+<Finding n="01" title="A better estimate may change the expensive part">
+A planner can produce a legal answer using a costly physical plan. Statistics matter most when a wrong row-count estimate changes a decision—such as join order or the size of an intermediate result—not merely because a query has many rows. Compare plans and resource use for representative queries rather than assuming a headline benchmark transfers to your workload.
+</Finding>
+
+The distinction is important because collecting information is itself work. Basin SQL's [warehouse settings](https://developers.cloudflare.com/basin-sql/sql-reference/) require **compaction enabled in Basin Catalog** for statistics. Generation is currently limited to a **100 GB per-table snapshot**. That per-table limit is not the same as a 100 GB ceiling on the entire benchmark dataset; a multi-table benchmark can be larger overall. Cloudflare says it expects to raise the limit, but that is a stated intention, not a capability to rely on today.
+
+The scan pattern depends on how a table changes:
+
+- For an **append-only table**, the first statistics generation scans the whole table; later runs scan only changed files.
+- For a table with **updates or deletes**, Basin SQL scans the whole table each time it generates statistics.
+
+Cloudflare says there is **no additional Basin SQL charge** for enabling automatic statistics, while standard **R2 request charges** still apply when reading data files. "No additional Basin SQL charge" does not mean "no work" or "no external billable requests." The documentation does not quantify how often your workload will regenerate statistics or how many R2 requests it will make, so estimating your own cost requires observing your own tables rather than multiplying an invented per-run rate.
+
+## A useful comparison with PostgreSQL—not an implementation claim
+
+[PostgreSQL's planner-statistics documentation](https://www.postgresql.org/docs/current/planner-stats.html) makes the uncertainty concrete. Row and page counts can be approximate and somewhat out of date; `ANALYZE` collects per-column distributions used for selectivity estimates. Raising a statistics target can improve estimates for irregular distributions at the cost of more statistics space and computation. More information can help, but it is not free.
+
+A trickier case is correlation. If two filters describe strongly related facts, multiplying their individual selectivities as though they were independent can produce a severe underestimate. PostgreSQL can collect **extended statistics** for selected column combinations, including dependencies and multivariate distinct counts, using `CREATE STATISTICS` and `ANALYZE`. It does not compute them for every combination automatically: there are too many possibilities, and increasing the sample can also increase collection time.
+
+That PostgreSQL example explains *why* table statistics alone are not a universal cure. It does **not** establish that Basin SQL uses PostgreSQL's sampling, histogram formats, `CREATE STATISTICS`, or any particular cross-column correction. Cloudflare's cited material describes enabling the feature and its scan behavior; it does not specify those internal algorithms. Likewise, Oracle's guide is a useful model of optimizer estimates and costs, not documentation of how Basin SQL implements its planner.
+
+<PullQuote>
+The planner cannot choose using the rows it has not read yet. It chooses using a model of those rows—and pays when the model is wrong.
+</PullQuote>
+
+## How I would test the trade-off
+
+Begin with a small set of real queries: a selective filter, a large multi-way join and a query that stresses memory. Record baseline runtime, memory use and R2 requests where you can measure them. Capture the plan with Basin SQL's documented `EXPLAIN` or `EXPLAIN FORMAT JSON`; `EXPLAIN` shows the plan without running the query. The [Basin SQL best-practices page](https://developers.cloudflare.com/basin-sql/reference/limitations-best-practices/) also recommends inspecting plans and using filters to reduce large join intermediates.
+
+Then verify that compaction is enabled, check whether each table's snapshot is within the current statistics limit, enable statistics in a **controlled warehouse**, and re-run the same queries. Compare the resulting plans, end-to-end timings and memory pressure. Track the R2 request impact while statistics are generated. Repeat after the data changes; a one-off test on append-only data does not represent the recurring scan cost of a frequently updated table.
+
+<Callout label="What would count as a win?">
+Look for a plan change and a repeatable reduction in the resource your workload actually constrains. If the plan stays the same, a faster run alone does not prove statistics caused the improvement. If a few queries improve but the changed scan pattern adds unacceptable work, keep the trade-off visible instead of reporting a single average speedup.
+</Callout>
+
+If the workload is shared, plan the experiment as an operational change: `stats.enabled` persists across queries and affects other users of that warehouse. Have a comparison window, record the setting before and after, and use `SET stats.enabled = false` or `RESET stats.enabled` deliberately if you need to revert. These are test recommendations; I have **not** enabled the feature on a live Basin warehouse or reproduced Cloudflare's benchmark.
+
+<Aside>
+This article uses Cloudflare's December 15 announcement and its published SQL documentation, with PostgreSQL and Oracle documentation for general optimizer context. It does not assume that those databases share Basin SQL's statistics format or planner algorithms. Product limits and settings can change; check the current vendor docs before changing a production warehouse.
+</Aside>
+
+Automatic statistics shift the planner from a weaker guess to a better-informed one in the cases the data actually describes. The improvement is valuable precisely because a wrong estimate can multiply downstream work. But statistics have their own collection path, constraints and operational costs. The question to ask is not "Are stats on?" It is: **Did the new estimates change the plan that matters, and was that change worth the work required to produce them?**
