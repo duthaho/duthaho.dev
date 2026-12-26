@@ -1,0 +1,102 @@
+---
+num: 27
+title: "The database is healthy"
+titleEm: "but can you restore it?"
+description: "A Percona Operator fix changes what happens when WAL archiving fails. It protects the recovery chain by retaining WAL, but turns repository outages into an urgent disk-capacity problem."
+date: 2026-12-26
+pinned: false
+filename: "healthy-database-can-you-restore-it.md"
+readMore:
+  - kind: "source"
+    title: "Percona Operator for PostgreSQL 3.1.2 has been released"
+    href: "https://docs.percona.com/new/2026/12/22/percona-operator-for-postgresql-312-has-been-released"
+    by: "Anastasia Alexandrova, December 22, 2026"
+  - kind: "source"
+    title: "Percona Operator for PostgreSQL 3.1.2 release notes"
+    href: "https://docs.percona.com/percona-operator-for-postgresql/3.1.2/ReleaseNotes/Kubernetes-Operator-for-PostgreSQL-RN3.1.2.html"
+    by: "Percona documentation"
+  - kind: "source"
+    title: "Continuous Archiving and Point-in-Time Recovery"
+    href: "https://www.postgresql.org/docs/current/continuous-archiving.html"
+    by: "PostgreSQL documentation"
+  - kind: "source"
+    title: "The Cumulative Statistics System: pg_stat_archiver"
+    href: "https://www.postgresql.org/docs/current/monitoring-stats.html"
+    by: "PostgreSQL documentation"
+  - kind: "source"
+    title: "pgBackRest User Guide: archiving, backup, and restore"
+    href: "https://pgbackrest.org/user-guide.html"
+    by: "pgBackRest documentation"
+---
+import Callout from '../../components/Callout.astro';
+import Finding from '../../components/Finding.astro';
+import Diagram from '../../components/Diagram.astro';
+import PullQuote from '../../components/PullQuote.astro';
+import Aside from '../../components/Aside.astro';
+
+A database can accept writes, answer queries, and pass its pod health checks while its recovery path is already broken. The failure might not be in PostgreSQL's foreground work at all. It can be in the quieter job of shipping write-ahead log (WAL) segments to the backup repository.
+
+[Percona Operator for PostgreSQL 3.1.2](https://docs.percona.com/new/2026/12/22/percona-operator-for-postgresql-312-has-been-released), released on December 22, 2026, changes the result reported when a pgBackRest archive push fails. Instead of allowing that failed push to be treated as successful, the archive command reports failure. PostgreSQL retains the WAL segment and retries. It sounds like a small change to an exit status; it is actually a decision about whether the system may discard a piece of its recovery history.
+
+## A backup is a starting point, not the whole journey
+
+A base backup gives recovery a snapshot to start from. PostgreSQL's [continuous-archiving documentation](https://www.postgresql.org/docs/current/continuous-archiving.html) requires an unbroken sequence of archived WAL files reaching back at least to the start of that backup. Replay the necessary WAL to make the backup consistent, then continue toward a chosen recovery target. A base backup on its own does not imply that an arbitrary later point in time is reachable.
+
+<Diagram label="The restore path" code={`
+Base backup ── WAL A ── WAL B ── WAL C ── target time
+               archived  archived  archived
+
+Base backup ── WAL A ── [missing] ── WAL C
+                       ↑
+             replay cannot cross this gap
+`} />
+
+A single missing segment can interrupt that path even while the primary database remains perfectly capable of serving today's requests. A current pod, a recent base backup, and a green readiness check answer different questions from *can I restore to the time I need?* The [pgBackRest guide](https://pgbackrest.org/user-guide.html) likewise describes the WAL range required for a backup and point-in-time recovery (PITR) over a continuous WAL stream.
+
+The same distinction applies to recovery objectives. An archive that is hours behind may still eventually catch up, but at this instant a disaster could leave recent changes unavailable from the remote repository. A local WAL segment that has not yet been archived is a chance to repair that gap—not a substitute for a verified off-host copy.
+
+## The exit status that decides whether WAL survives
+
+For an `archive_command`, [PostgreSQL's rule](https://www.postgresql.org/docs/current/continuous-archiving.html) is unambiguous: **zero means the segment was archived**. PostgreSQL may then remove or recycle that local segment. A nonzero exit status means it was not archived, so PostgreSQL keeps it and tries again periodically. The command must therefore report success *if and only if* the data was durably archived, not merely because an error was logged somewhere.
+
+The [detailed 3.1.2 release notes](https://docs.percona.com/percona-operator-for-postgresql/3.1.2/ReleaseNotes/Kubernetes-Operator-for-PostgreSQL-RN3.1.2.html) narrow the old failure mode. On **3.1.1 and earlier, when `spec.backups.trackLatestRestorableTime` was enabled**, a failed pgBackRest push *could* exit successfully. PostgreSQL would then remove the segment, leaving a gap that point-in-time recovery could not cross. This was a conditional bug, not a claim that every archive failure on every older installation lost WAL.
+
+From 3.1.2, a failed push is treated as a failure and the segment remains available for retry. Percona says the Operator applies the new archive command with a **configuration reload, without restarting the pods**. That deployment detail is useful, but neither a successful rollout nor a healthy pod proves that any earlier missing WAL has reappeared.
+
+<Finding n="01" title="The important signal is the outcome">
+An archive command that logs an error and returns success can be more dangerous than one that visibly fails: PostgreSQL is allowed to reclaim the segment after a zero result. The fix preserves the possibility of recovery through a temporary repository outage; it does not reconstruct WAL that was already lost.
+</Finding>
+
+## The correct failure mode still needs a disk budget
+
+Retaining WAL is safer for the recovery chain, but it moves the pressure onto local storage. The PostgreSQL documentation warns that when archiving falls significantly behind, `pg_wal/` can accumulate unarchived segment files until available disk space is exhausted. If that happens, the running database can stop being healthy as well. This is a trade-off, not an argument for making archiving falsely succeed or deleting the unarchived files to quiet an alert.
+
+Think of a repository outage as a race among three things: the rate at which the workload generates WAL, the free space on the volume that holds it, and the time until archiving resumes and catches up. Provisioning more space buys time, but it does not repair the repository. A low-WAL test environment may conceal a production failure that is visible within a busy write window. A replica's apparent health does not certify the archive or make an absent segment reappear in the backup repository.
+
+Percona explicitly recommends [monitoring three signals after the upgrade](https://docs.percona.com/percona-operator-for-postgresql/3.1.2/ReleaseNotes/Kubernetes-Operator-for-PostgreSQL-RN3.1.2.html): `pg_stat_archiver.failed_count`, the number of `.ready` files in `pg_wal/archive_status`, and data-volume usage. Taken together they make the trade-off operational rather than philosophical:
+
+- **Failures:** watch for increases in `failed_count` and inspect the most recent failure. [PostgreSQL's statistics reference](https://www.postgresql.org/docs/current/monitoring-stats.html) also exposes `last_failed_wal`, `last_failed_time`, and `stats_reset`. The counter is cumulative since reset, so an old nonzero value alone is not a new incident. PostgreSQL documents some archiver abort cases that are **not** reported in `pg_stat_archiver`; do not make this your only alarm.
+- **Backlog and freshness:** track pending `.ready` files and the age of the last successful archive (`last_archived_time`), with workload context. An idle database may have nothing new to ship; a stalled archiver under active writes is different. Alert on an archive delay that threatens your recovery objective, not on elapsed time in isolation.
+- **Capacity:** alert on free space and its consumption trend on the volume holding WAL, before the last safe intervention window. Size headroom for the outage and for catching up when the repository returns. The exact threshold depends on measured WAL generation and recovery time; there is no universal number to copy from a release note.
+
+<Callout label="Do not turn failure into success">
+Disabling archiving, forcing a successful exit status, or deleting pending WAL may relieve local disk pressure at the cost of an unrecoverable interval. Treat the repository outage and shrinking WAL headroom as an incident. Restore the archive path, provide safe temporary capacity if necessary, and follow a documented backup-and-recovery procedure rather than clearing files ad hoc.
+</Callout>
+
+## Prove the path with a restore, not a dashboard
+
+The [pgBackRest user guide](https://pgbackrest.org/user-guide.html) shows a configuration `check` that tests archive configuration, and backup metadata that records the WAL range needed for consistency. Those are worthwhile checks; neither is a rehearsal of the complete restore. A green backup job tells you the job finished, not that you can meet your restore-time and recovery-point objectives under the conditions you will actually face.
+
+A controlled exercise should restore to an **isolated** environment, choose a target time after the new backup, and confirm both that replay reached the intended point and that the expected data is present. Record how long it took, which base backup and archived segments were used, and whether the observed recovery point meets the objective. Test an archive interruption and recovery in a non-production environment: can the backlog drain, and can you restore across the interval once the repository is back? Do not assume a simulated outage is harmless on a shared volume.
+
+For anyone upgrading from 3.1.1 or earlier, the release notes add a critical exception: **if the repository was unavailable on the older version, take a new full backup after upgrading**. A new full backup gives you a fresh starting point for future recovery once archiving is healthy; it cannot retroactively bridge a segment already discarded under the old behavior. Check the history of repository outages, not just the current software version, before asserting the old PITR chain is intact.
+
+<PullQuote>
+The database being up tells you what it can do now. A restore drill tells you what its history can still recover.
+</PullQuote>
+
+<Aside>
+This is an analysis of Percona's published 3.1.2 release notes, PostgreSQL's archive semantics, and the pgBackRest guide. I have not upgraded a cluster, induced a repository outage, or completed a restore against your data. Use the documentation for your deployed versions and rehearse destructive recovery steps only in an isolated environment.
+</Aside>
+
+The better archive behavior protects a choice you might desperately need later: keeping a segment until there is an actual copy in the repository. But preservation is only half the design. The other half is an alarm and enough space to survive the interval before retry succeeds. The operational question is not merely **“Is PostgreSQL running?”** It is **“How far back and how far forward can we prove a restore will go—and how long can we keep the missing WAL until it gets there?”**
